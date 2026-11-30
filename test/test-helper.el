@@ -54,6 +54,12 @@
 
 (load (expand-file-name "org-auto-scheduler.el" oas-test-root) nil t)
 
+;; Batch Emacs on CI has no D-Bus and no terminal.  Clocking into an overdue
+;; task makes Org send a desktop notification, and killing a buffer with a
+;; running clock asks whether to clock out; either one aborts the suite.
+(setq org-show-notification-handler #'ignore)
+(advice-add 'org-check-running-clock :override #'ignore)
+
 ;; Many suites assume a morning start.  Pin `current-time' to 08:00 today so the
 ;; run is deterministic at any time of day.  Suites that bind `current-time'
 ;; themselves via `cl-letf' override this.

@@ -1257,11 +1257,11 @@ Returns a truncated string (max 20 chars) or nil."
                         (goto-char (marker-position marker))
                         (catch 'found
                           (let ((tags (org-get-tags nil t)))
-                            (when (cl-find-if (lambda (tag) (string-equal-ignore-case tag "PROJECT")) tags)
+                            (when (cl-find-if (lambda (tag) (eq t (compare-strings tag nil nil "PROJECT" nil nil t))) tags)
                               (throw 'found (org-get-heading t t t t))))
                           (while (org-up-heading-safe)
                             (let ((tags (org-get-tags nil t)))
-                              (when (cl-find-if (lambda (tag) (string-equal-ignore-case tag "PROJECT")) tags)
+                              (when (cl-find-if (lambda (tag) (eq t (compare-strings tag nil nil "PROJECT" nil nil t))) tags)
                                 (throw 'found (org-get-heading t t t t)))))
                           nil)))))
           (when name
