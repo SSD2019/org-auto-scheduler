@@ -106,7 +106,8 @@ Time is Mon 2026-01-05 08:00 unless BODY rebinds `test-fixed-now'."
 (t39-with-file t39-done-placeholder
   (find-file-noselect file)
   (t39-bg-job)
-  (assert-true (not (string-match-p "Big job (Remaining)" (t39-disk file)))
+  ;; The parent's credit note names the piece, so match the heading itself.
+  (assert-true (not (string-match-p "^\\*\\* DONE Big job (Remaining)" (t39-disk file)))
                "Test 39.2c: The background run still cleans up the DONE placeholder"))
 
 ;;; #3: a task that cannot meet its deadline must not re-trigger re-planning.

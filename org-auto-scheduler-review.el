@@ -30,6 +30,8 @@
 (require 'color)
 
 (declare-function org-auto-scheduler--score-signature "org-auto-scheduler")
+(declare-function org-auto-scheduler--effort-fully-logged "org-auto-scheduler" (marker))
+(declare-function org-auto-scheduler--format-minutes "org-auto-scheduler" (minutes))
 (declare-function org-auto-scheduler--score-signature-changed-p "org-auto-scheduler")
 (eval-when-compile (require 'evil nil t))
 
@@ -1370,6 +1372,16 @@ TASK is a list: (id start end tags consider headline sched-str marker depth stat
     ;; Default effort used?
     (when (and valid-m (not effort-prop))
       (push "Using default effort estimate" warnings))
+    ;; Every minute of the estimate is logged (real or credited clocks) but the
+    ;; task is still open.  The scheduler never closes it; prompt the user.
+    (let ((logged (and valid-m effort-prop
+                       (not (eq (nth 9 task) :placeholder))
+                       (org-auto-scheduler--effort-fully-logged m))))
+      (when logged
+        (push (format "⏱ All effort logged (%s of %s), task still open — t: close, e: re-estimate"
+                      (org-auto-scheduler--format-minutes (car logged))
+                      (org-auto-scheduler--format-minutes (cdr logged)))
+              warnings)))
     ;; Explicit Blocker / Dependency Checks
     (when valid-m
       (let ((resolved (org-auto-scheduler--resolve-blocker-specs m)))

@@ -5344,32 +5344,120 @@ Returns a list of plists with :marker, :part-num, :org-id, :headline, :scheduled
                                    (< (plist-get a :part-num)
                                       (plist-get b :part-num)))))))
 
+(defun org-auto-scheduler--format-minutes (minutes)
+  "Format MINUTES as H:MM."
+  (format "%d:%02d" (/ minutes 60) (% minutes 60)))
+
+(defun org-auto-scheduler--effort-fully-logged (marker)
+  "Return (LOGGED . TOTAL) minutes if the open task at MARKER has used its effort.
+TOTAL is Effort times the effort multiplier; LOGGED counts real and credited
+clocks the same way the scheduler does.  Return nil when the task is DONE,
+has no Effort, or still has effort left."
+  (when (and (markerp marker) (marker-buffer marker))
+    (let* ((done (org-with-point-at marker
+                   (member (org-get-todo-state) org-done-keywords)))
+           (effort (org-auto-scheduler-get-effort marker)))
+      (when (and effort (not done))
+        (let ((total (round (* effort (org-auto-scheduler-get-effort-multiplier marker))))
+              (logged (org-auto-scheduler-get-clocked-time marker)))
+          (when (and (> total 0) (>= logged total))
+            (cons logged total)))))))
+
+(defun org-auto-scheduler--placeholder-clock-lines ()
+  "Return the CLOCK lines in the LOGBOOK of the heading at point, in order."
+  (save-excursion
+    (org-back-to-heading t)
+    (let ((end (save-excursion (or (outline-next-heading) (point-max))))
+          (clocks '()))
+      (when (re-search-forward ":LOGBOOK:" end t)
+        (let ((lb-start (point))
+              (lb-end (if (re-search-forward ":END:" end t)
+                          (match-beginning 0)
+                        end)))
+          (goto-char lb-start)
+          (while (re-search-forward "^[ \t]*CLOCK:.*$" lb-end t)
+            (push (match-string 0) clocks))))
+      (nreverse clocks))))
+
+(defun org-auto-scheduler--format-inactive-timestamp (time)
+  "Format TIME as an inactive Org timestamp with hours and minutes."
+  (format-time-string "[%Y-%m-%d %a %H:%M]" time))
+
+(defun org-auto-scheduler--placeholder-credit-lines (clocks)
+  "Return LOGBOOK lines crediting the DONE placeholder at point to its parent.
+CLOCKS are the placeholder's own CLOCK lines.  The credit is the
+placeholder's Effort minus the time clocked on it.  When positive, return a
+CLOCK line for that many minutes followed by a note line; otherwise nil.
+
+The CLOCK starts where the last real clock on the placeholder stopped, or at
+its SCHEDULED start.  It never ends after the time the placeholder was marked
+DONE (its CLOSED timestamp, or now): if it would, it ends at that time instead
+and starts the credit earlier."
+  (let ((state (org-get-todo-state)))
+    (when (and state (member state org-done-keywords))
+      (let* ((effort-str (org-entry-get nil "Effort"))
+             (effort (and effort-str
+                          (ignore-errors (round (org-duration-to-minutes effort-str)))))
+             (clocked 0)
+             (last-clock-end nil))
+        (dolist (line clocks)
+          (when (string-match "CLOCK: *\\[\\([^]]+\\)\\]--\\[\\([^]]+\\)\\] *=> *\\([0-9]+\\):\\([0-9]+\\)"
+                              line)
+            (let ((clock-end (org-auto-scheduler-parse-time-string (match-string 2 line))))
+              (setq clocked (+ clocked
+                               (* 60 (string-to-number (match-string 3 line)))
+                               (string-to-number (match-string 4 line))))
+              (when (or (null last-clock-end) (time-less-p last-clock-end clock-end))
+                (setq last-clock-end clock-end)))))
+        (let ((credit (and effort (- effort clocked))))
+          (when (and credit (> credit 0))
+            (let* ((closed (org-entry-get nil "CLOSED"))
+                   (done-time (or (and closed (ignore-errors (org-time-string-to-time closed)))
+                                  (current-time)))
+                   (slot-start (car (org-auto-scheduler-parse-scheduled-time-range
+                                     (org-entry-get nil "SCHEDULED"))))
+                   (credit-secs (seconds-to-time (* 60 credit)))
+                   (start (or last-clock-end slot-start (time-subtract done-time credit-secs)))
+                   (end (time-add start credit-secs))
+                   (duration (format "%d:%02d" (/ credit 60) (% credit 60))))
+              (when (time-less-p done-time end)
+                (setq end done-time
+                      start (time-subtract done-time credit-secs)))
+              (list (format "CLOCK: %s--%s => %2d:%02d"
+                            (org-auto-scheduler--format-inactive-timestamp start)
+                            (org-auto-scheduler--format-inactive-timestamp end)
+                            (/ credit 60) (% credit 60))
+                    (format "- Credited split piece \"%s\" (%s, not clocked) marked DONE %s"
+                            (org-get-heading t t t t) duration
+                            (org-auto-scheduler--format-inactive-timestamp done-time))))))))))
+
+(defun org-auto-scheduler--remove-placeholder-at-point (parent-marker)
+  "Delete the placeholder subtree at point and move its time to PARENT-MARKER.
+Real CLOCK lines move to the parent.  A DONE placeholder also credits its
+unclocked effort to the parent, so the scheduler does not plan that work
+again; see `org-auto-scheduler--placeholder-credit-lines'.  The parent's
+TODO state is never changed.  Return the number of real CLOCK lines moved."
+  (org-back-to-heading t)
+  (let* ((clocks (org-auto-scheduler--placeholder-clock-lines))
+         (credit (org-auto-scheduler--placeholder-credit-lines clocks)))
+    (org-cut-subtree)
+    (when (and (or clocks credit)
+               parent-marker (markerp parent-marker) (marker-buffer parent-marker))
+      (org-with-point-at parent-marker
+        (org-auto-scheduler--insert-clock-entries (append clocks credit))))
+    (length clocks)))
+
 (defun org-auto-scheduler--cleanup-task-placeholders (parent-marker origin-id)
-  "Remove all existing placeholder child subtasks under PARENT-MARKER for ORIGIN-ID.
-Preserves any clocks back to PARENT-MARKER."
+  "Remove every placeholder child of PARENT-MARKER for ORIGIN-ID.
+Moves their clocks, and the credit for DONE ones, to PARENT-MARKER."
   (let ((phs (org-auto-scheduler--find-child-placeholders parent-marker origin-id)))
     (dolist (ph phs)
       (let ((m (plist-get ph :marker)))
         (when (and m (markerp m) (marker-buffer m))
           (org-with-point-at m
-            (let ((clocks '()))
-              (save-excursion
-                (let ((end (save-excursion (or (outline-next-heading) (point-max)))))
-                  (when (re-search-forward ":LOGBOOK:" end t)
-                    (let ((lb-start (point))
-                          (lb-end (if (re-search-forward ":END:" end t)
-                                      (match-beginning 0)
-                                    end)))
-                      (goto-char lb-start)
-                      (while (re-search-forward "^[ \t]*CLOCK:.*$" lb-end t)
-                        (push (match-string 0) clocks))))))
-              (org-back-to-heading t)
-              (org-cut-subtree)
-              (setq org-auto-scheduler--session-cleaned-placeholders
-                    (1+ (or org-auto-scheduler--session-cleaned-placeholders 0)))
-              (when (and clocks parent-marker (markerp parent-marker) (marker-buffer parent-marker))
-                (org-with-point-at parent-marker
-                  (org-auto-scheduler--insert-clock-entries (nreverse clocks)))))))))))
+            (org-auto-scheduler--remove-placeholder-at-point parent-marker)
+            (setq org-auto-scheduler--session-cleaned-placeholders
+                  (1+ (or org-auto-scheduler--session-cleaned-placeholders 0)))))))))
 
 (defun org-auto-scheduler--place-split-placeholders (origin-id headline marker topo-depth rem-effort min-chunk tags time-block active-gap search-time start-date-str)
   "Place REM-EFFORT across subsequent slots/days as placeholder subtasks.
@@ -5488,24 +5576,9 @@ Returns the end-time of the last placeholder scheduled today, or SEARCH-TIME."
           (let ((m (plist-get e-ph :marker)))
             (when (and m (markerp m) (marker-buffer m))
               (org-with-point-at m
-                (let ((clocks '()))
-                  (save-excursion
-                    (let ((end (save-excursion (or (outline-next-heading) (point-max)))))
-                      (when (re-search-forward ":LOGBOOK:" end t)
-                        (let ((lb-start (point))
-                              (lb-end (if (re-search-forward ":END:" end t)
-                                          (match-beginning 0)
-                                        end)))
-                          (goto-char lb-start)
-                          (while (re-search-forward "^[ 	]*CLOCK:.*$" lb-end t)
-                            (push (match-string 0) clocks))))))
-                  (org-back-to-heading t)
-                  (org-cut-subtree)
-                  (setq org-auto-scheduler--session-cleaned-placeholders
-                        (1+ (or org-auto-scheduler--session-cleaned-placeholders 0)))
-                  (when (and clocks marker (markerp marker) (marker-buffer marker))
-                    (org-with-point-at marker
-                      (org-auto-scheduler--insert-clock-entries (nreverse clocks)))))))))))
+                (org-auto-scheduler--remove-placeholder-at-point marker)
+                (setq org-auto-scheduler--session-cleaned-placeholders
+                      (1+ (or org-auto-scheduler--session-cleaned-placeholders 0)))))))))
     (org-auto-scheduler--set-unplaced-effort origin-id rem-effort)
     last-today-end))
 
@@ -5675,8 +5748,7 @@ Returns the end-time of the last Pomodoro chunk."
           (let ((m (plist-get e-ph :marker)))
             (when (and m (markerp m) (marker-buffer m))
               (org-with-point-at m
-                (org-back-to-heading t)
-                (org-cut-subtree)
+                (org-auto-scheduler--remove-placeholder-at-point marker)
                 (setq org-auto-scheduler--session-cleaned-placeholders
                       (1+ (or org-auto-scheduler--session-cleaned-placeholders 0)))))))))
     (org-auto-scheduler--set-unplaced-effort origin-id rem-effort)
@@ -5809,7 +5881,9 @@ START-TIME and END-TIME define the scheduled window."
 When ALL-PLACEHOLDERS is non-nil (or called interactively), removes ALL placeholders.
 When ALL-PLACEHOLDERS is nil, only removes:
 1. Placeholders with clock entries (clocks transferred to parent task).
-2. Placeholders marked DONE (the parent remains in its current state).
+2. Placeholders marked DONE.  Their unclocked effort is credited to the
+   parent as a CLOCK entry plus a LOGBOOK note, so the work is not planned
+   again; the parent's TODO state is left alone.
 3. Orphaned placeholders whose parent task no longer exists, is DONE, is
    waiting, lost its AUTOSCH tag, or is no longer splittable.
 Active valid placeholders of TODO splittable tasks are preserved to avoid churn.
@@ -5869,41 +5943,24 @@ Any clock entries in a cleaned placeholder are transferred to its parent."
                              (parent-is-splittable (when parent-exists
                                                      (org-with-point-at parent-marker
                                                        (or (member org-auto-scheduler-splittable-tag (org-get-tags))
-                                                           (org-auto-scheduler-get-task-pomodoro-spec parent-marker origin-id)))))
-                             (clocks '()))
-                        ;; Extract CLOCK lines from LOGBOOK if any
-                        (save-excursion
-                          (let ((end (save-excursion (or (outline-next-heading) (point-max)))))
-                            (when (re-search-forward ":LOGBOOK:" end t)
-                              (let ((lb-start (point))
-                                    (lb-end (if (re-search-forward ":END:" end t)
-                                                (match-beginning 0)
-                                              end)))
-                                (goto-char lb-start)
-                                (while (re-search-forward "^[ 	]*CLOCK:.*$" lb-end t)
-                                  (push (match-string 0) clocks))))))
+                                                           (org-auto-scheduler-get-task-pomodoro-spec parent-marker origin-id))))))
                         (let ((should-delete
                                (or all-placeholders
-                                   (> (length clocks) 0)
+                                   (org-auto-scheduler--placeholder-clock-lines)
                                    is-done
                                    (not parent-exists)
                                    parent-is-done
                                    parent-unscheduled
                                    (not parent-is-splittable))))
                           (when should-delete
-                            ;; Delete the placeholder subtree FIRST
-                            (org-back-to-heading t)
-                            (org-cut-subtree)
-                            (setq modified t)
-                            (setq total-deleted (1+ total-deleted))
-                            ;; Transfer clocks to parent if found
-                            (when (and clocks parent-exists)
-                              (let ((clock-lines (nreverse clocks)))
-                                (org-with-point-at parent-marker
-                                  (org-auto-scheduler--insert-clock-entries clock-lines))
-                                (setq total-clocks-preserved (+ total-clocks-preserved (length clock-lines)))
+                            (let ((moved (org-auto-scheduler--remove-placeholder-at-point
+                                          (and parent-exists parent-marker))))
+                              (setq modified t)
+                              (setq total-deleted (1+ total-deleted))
+                              (when (and (> moved 0) parent-exists)
+                                (setq total-clocks-preserved (+ total-clocks-preserved moved))
                                 (org-auto-scheduler--log-info* "[org-auto-scheduler-cleanup-placeholders] Preserved %d clock entries from placeholder to parent task"
-                                                              (length clock-lines))))))))))
+                                                              moved)))))))))
                 (when modified
                   (save-buffer))))))))
     (when (or (> total-deleted 0) (> total-clocks-preserved 0))
@@ -6117,9 +6174,11 @@ TOPO-DEPTH represents Kahn's Topological Sort computed depth."
                  (first-waiting-title (when has-waiting-blocker
                                         (org-with-point-at (car waiting-blockers)
                                           (org-get-heading t t t t))))
-                 (reason (if has-waiting-blocker
-                             (format "Blocked by WAITING: '%s'" (or first-waiting-title "task"))
-                           "Blocked by unmet dependencies")))
+                 (reason (cond
+                          (has-waiting-blocker
+                           (format "Blocked by WAITING: '%s'" (or first-waiting-title "task")))
+                          ((org-auto-scheduler--unfit-blocker-reason marker task-id))
+                          (t "Blocked by unmet dependencies"))))
             (org-auto-scheduler--log-info* "[org-auto-scheduler-schedule-single-task] Task '%s' is %s. %s." headline status-str reason)
             (when (and task-id (hash-table-p org-auto-scheduler--placement-traces))
               (puthash task-id (list :base-effort base-effort :multiplier multiplier :total-effort total-effort
@@ -6455,6 +6514,30 @@ respecting working hours and task score.")
 
 (defvar org-auto-scheduler--ignore-blockers-p nil
   "Internal flag to dynamically bypass all dependency blockers when recalculating visual order.")
+
+(defun org-auto-scheduler--unfit-blocker-reason (marker task-id)
+  "Return why the task at MARKER waits on a blocker that did not fully fit.
+Checks MARKER's BLOCKERs and TASK-ID's ordered-sibling predecessors for one
+whose remaining effort could not all be placed within
+`org-auto-scheduler-max-days-to-check' days.  Return nil if there is none."
+  (let ((ids (delq nil (mapcar (lambda (b) (org-with-point-at b (org-id-get)))
+                               (org-auto-scheduler-get-blockers marker)))))
+    (when (and task-id (hash-table-p org-auto-scheduler--last-preds-map))
+      (setq ids (append ids (gethash task-id org-auto-scheduler--last-preds-map))))
+    (cl-some
+     (lambda (id)
+       (let* ((entry (assoc id org-auto-scheduler-completed-tasks))
+              (unplaced (and entry (plist-get (nthcdr 11 entry) :unplaced-effort))))
+         (when (and (numberp unplaced) (> unplaced 0))
+           (let* ((m (org-id-find id 'marker))
+                  (title (or (and m (org-with-point-at m (org-get-heading t t t t)))
+                             (nth 5 entry)
+                             id)))
+             (format "Blocker '%s' has %s left that doesn't fit within %d day%s"
+                     title (org-auto-scheduler--format-minutes unplaced)
+                     org-auto-scheduler-max-days-to-check
+                     (if (= org-auto-scheduler-max-days-to-check 1) "" "s"))))))
+     (delete-dups ids))))
 
 (defun org-auto-scheduler--evaluate-blockers (marker)
   "Return (ALL-MET-P . LATEST-END-TIME) for the blockers of MARKER.
