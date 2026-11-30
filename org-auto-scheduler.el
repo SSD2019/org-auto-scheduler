@@ -2049,8 +2049,7 @@ Checks for what-if overrides in the review buffer if active."
 but only considering time after the last DONE, NOTE, or DROPPED state change."
   (let ((clock-sum 0)
         (last-state-change nil)
-        (current-clock-time nil)
-        logbook-start logbook-end)
+        (current-clock-time nil))
     (with-current-buffer (marker-buffer marker)
       (save-excursion
         (goto-char (marker-position marker))
@@ -2064,37 +2063,42 @@ but only considering time after the last DONE, NOTE, or DROPPED state change."
           (setq current-clock-time (float-time (time-subtract (current-time) org-clock-start-time))))
 
         (org-back-to-heading t)
-        (let ((task-end (save-excursion
+        (let ((heading-start (point))
+              (task-end (save-excursion
                           (or (outline-next-heading)
                               (point-max)))))
-          (when (re-search-forward ":LOGBOOK:" task-end t)
-            (setq logbook-start (point))
-            (if (re-search-forward ":END:" task-end t)
-                (setq logbook-end (match-beginning 0))
-              (setq logbook-end task-end))
-            (org-auto-scheduler--log-debug* "LOGBOOK found from %d to %d" logbook-start logbook-end)
+          ;; First pass: find the most recent state change across the whole entry.
+          ;; With `org-log-into-drawer' nil, state-change notes live outside
+          ;; `:LOGBOOK:', and with `org-log-states-order-reversed' non-nil (the
+          ;; default) newer entries appear above older ones, so take the max.
+          (goto-char heading-start)
+          (while (re-search-forward
+                  "^[ \t]*- State \"\\(DONE\\|NOTE\\|DROPPED\\)\".*?\\[\\([0-9]\\{4\\}-[0-9]\\{2\\}-[0-9]\\{2\\}[^]]*\\)\\]"
+                  task-end t)
+            (let ((ts (org-auto-scheduler-parse-time-string (match-string 2))))
+              (when (and ts (or (null last-state-change)
+                                (time-less-p last-state-change ts)))
+                (setq last-state-change ts))))
+          (org-auto-scheduler--log-debug* "Last state change: %s"
+                                         (and last-state-change (format-time-string "%Y-%m-%d %H:%M:%S" last-state-change)))
 
-            ;; First pass: find the last state change
-            (goto-char logbook-start)
-            (while (re-search-forward "- State \"\\(DONE\\|NOTE\\|DROPPED\\)\".*\\[\\([^]]+\\)\\]" logbook-end t)
-              (setq last-state-change (org-auto-scheduler-parse-time-string (match-string 2))))
-            (org-auto-scheduler--log-debug* "Last state change: %s"
-                                           (and last-state-change (format-time-string "%Y-%m-%d %H:%M:%S" last-state-change)))
-
-            ;; Second pass: sum up clock entries after the last state change
-            (goto-char logbook-start)
-            (while (re-search-forward "^[ \t]*CLOCK: \\[\\([^]]+\\)\\]--\\[\\([^]]+\\)\\] =>[ ]*\\([0-9]+:[0-9]+\\)" logbook-end t)
-              (let* ((start-str (match-string 1))
-                     (duration-str (match-string 3))
-                     (start-time (org-auto-scheduler-parse-time-string start-str))
-                     (duration-parts (split-string duration-str ":"))
-                     (duration-minutes (+ (* 60 (string-to-number (car duration-parts)))
-                                          (string-to-number (cadr duration-parts)))))
-                (when (or (null last-state-change)
-                          (time-less-p last-state-change start-time))
-                  (setq clock-sum (+ clock-sum duration-minutes))
-                  (org-auto-scheduler--log-debug* "Added clock entry: %s, duration: %d minutes, new sum: %f"
-                                                 start-str duration-minutes clock-sum))))))))
+          ;; Second pass: sum up clock entries after the last state change
+          ;; (handles both drawer-based and bare CLOCK lines).
+          (goto-char heading-start)
+          (while (re-search-forward
+                  "^[ \t]*CLOCK:[ \t]*\\[\\([^]]+\\)\\]--\\[\\([^]]+\\)\\] =>[ \t]*\\([0-9]+:[0-9]+\\)"
+                  task-end t)
+            (let* ((start-str (match-string 1))
+                   (duration-str (match-string 3))
+                   (start-time (org-auto-scheduler-parse-time-string start-str))
+                   (duration-parts (split-string duration-str ":"))
+                   (duration-minutes (+ (* 60 (string-to-number (car duration-parts)))
+                                        (string-to-number (cadr duration-parts)))))
+              (when (or (null last-state-change)
+                        (time-less-p last-state-change start-time))
+                (setq clock-sum (+ clock-sum duration-minutes))
+                (org-auto-scheduler--log-debug* "Added clock entry: %s, duration: %d minutes, new sum: %f"
+                                               start-str duration-minutes clock-sum)))))))
     (let ((total-time (floor (+ clock-sum (or (and current-clock-time (/ current-clock-time 60)) 0)))))
       (org-auto-scheduler--log-debug* "Total clocked time: %d minutes" total-time)
       total-time)))
