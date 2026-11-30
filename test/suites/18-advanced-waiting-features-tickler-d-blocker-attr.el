@@ -101,7 +101,13 @@
                                "Test 18.3: Waiting note logged in task body"))))
             ;; Verify auto-advanced and clocked into next task in HUD buffer
             (with-current-buffer hud-buf
-              (assert-equal org-auto-scheduler-focus--target-marker nxt-m
+              ;; Compare by ID: `nxt-m' goes stale on Emacs 28/29, where the
+              ;; WAITING note is inserted at its position and the marker stays
+              ;; behind it, inside the previous task.
+              (assert-equal (org-with-point-at org-auto-scheduler-focus--target-marker
+                              (org-back-to-heading t)
+                              (org-id-get))
+                            "test-adv-focus-nxt"
                            "Test 18.3: Focus HUD auto-advanced target to next task"))
             (when (fboundp 'org-clock-is-active)
               (when (org-clock-is-active)

@@ -202,7 +202,7 @@ Returns non-nil if lease is held by this host, or nil if another host holds a fr
              (holder (and (plistp existing) (plist-get existing :hostname)))
              (ts (and (plistp existing) (plist-get existing :timestamp))))
         (if (and holder ts
-                 (not (string-equal-ignore-case holder my-host))
+                 (not (eq t (compare-strings holder nil nil my-host nil nil t)))
                  (< (- now ts) lease-ttl))
             (progn
               (org-auto-scheduler--log-debug*
